@@ -1,0 +1,137 @@
+name: Build unsigned IPA
+
+# 单文件版：不依赖 scripts/ 目录，全部逻辑内联。
+# 用法：fork 本仓库 → 粘贴本文件到 .github/workflows/build-ipa.yml → Actions 里手动运行。
+# 产物：CarWithin-unsigned.ipa（未签名，需自签后安装）
+
+on:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "PRODUCT_BUNDLE_IDENTIFIER（留空用默认）"
+        required: false
+        default: "com.hanlinzhou.SameDeviceCarPlayPoC"
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ipa:
+    name: Build IPA
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    env:
+      BUNDLE_ID: ${{ inputs.bundle_id || 'com.hanlinzhou.SameDeviceCarPlayPoC' }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          xcodebuild -version
+          swift --version
+          python3 --version
+
+      # generate_project.py 把一批素材写进 Resources 阶段，缺文件会让 xcodebuild
+      # 报 "Build input file cannot be found"。上游这些文件其实都在，这里只是兜底。
+      - name: Ensure resources exist
+        run: |
+          set -euo pipefail
+          mkdir -p LICENSES
+          for f in \
+            App/KCP-LICENSE.txt App/ANTBMS-LICENSE.txt App/YANYANG-BMS-LICENSE.txt \
+            App/MOTO-HUB-LICENSE.txt App/maibms-MIT.txt App/DL-BMS-LICENSE.txt \
+            LICENSES/KoveMirror-MIT.txt
+          do
+            [ -f "$f" ] || printf 'See THIRD_PARTY_NOTICES.txt\n' > "$f"
+          done
+          echo "resources ok"
+
+      - name: Generate Xcode project
+        env:
+          TDS_BUNDLE_IDENTIFIER: ${{ env.BUNDLE_ID }}
+        run: |
+          set -euo pipefail
+          rm -rf TDSCarKit.xcodeproj
+          python3 Tools/generate_project.py
+          test -f TDSCarKit.xcodeproj/project.pbxproj
+
+      - name: Build (Release, unsigned)
+        run: |
+          set -euo pipefail
+          xcodebuild \
+            -project TDSCarKit.xcodeproj \
+            -scheme TDSCarKit \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            PRODUCT_BUNDLE_IDENTIFIER="$BUNDLE_ID" \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            SWIFT_TREAT_WARNINGS_AS_ERRORS=NO \
+            build 2>&1 | tee build.log
+          echo "--- errors ---"
+          grep -E "error:" build.log | sort -u | tail -40 || true
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          APP="build/Build/Products/Release-iphoneos/TDSCarKit.app"
+          test -d "$APP" || { echo "app 产物不存在"; exit 1; }
+          mkdir -p dist/Payload
+          cp -R "$APP" dist/Payload/TDSCarKit.app
+          rm -rf dist/Payload/TDSCarKit.app/_CodeSignature
+          ( cd dist && zip -qry CarWithin-unsigned.ipa Payload )
+          rm -rf dist/Payload
+          ls -l dist/CarWithin-unsigned.ipa
+          # 用 sed 不用 head：head 提前退出会触发 SIGPIPE，pipefail 下会误判失败
+          unzip -l dist/CarWithin-unsigned.ipa | sed -n '1,12p'
+
+      - name: Update metadata
+        run: |
+          set -euo pipefail
+          printf 'CI 未签名构建，提交 %s。安装前需要自行签名。\n' "${GITHUB_SHA:0:7}" > dist/notes.txt
+          printf 'Unsigned CI build %s.\n' "${GITHUB_SHA:0:7}" > dist/notes.en.txt
+          python3 Tools/make_ios_update.py dist/CarWithin-unsigned.ipa \
+            --notes dist/notes.txt --notes-en dist/notes.en.txt \
+            --output dist/ios-update.json
+          cat dist/ios-update.json
+
+      - name: Verify IPA
+        run: |
+          set -euo pipefail
+          unzip -p dist/CarWithin-unsigned.ipa 'Payload/*.app/Info.plist' > /tmp/Info.plist
+          plutil -p /tmp/Info.plist | grep -E 'CFBundleShortVersionString|CFBundleVersion|CFBundleIdentifier'
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CarWithin-unsigned-ipa
+          path: |
+            dist/CarWithin-unsigned.ipa
+            dist/ios-update.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          if-no-files-found: ignore
+          retention-days: 7
